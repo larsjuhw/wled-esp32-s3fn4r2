@@ -1,0 +1,96 @@
+name: WLED voor het bed
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wled-bed
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/wled/WLED/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Onverwachte tag: $tag"; exit 1; }
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          build=true
+          if grep -qxF "$tag" <<< "$tags"; then build=false; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "$tag, bouwen: $build"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: bed
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: wled/WLED
+          ref: ${{ needs.check.outputs.tag }}
+          path: wled
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: wled/.nvmrc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bouwen
+        working-directory: wled
+        env:
+          WLED_REPO: ${{ github.repository }}
+        run: |
+          cp ../bed/platformio_override.ini .
+          pip install -r requirements.txt
+          npm ci
+          pio run -e esp32s3_4M_dio_psram
+      - name: Controleren
+        working-directory: wled/build_output/release
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          WLED_REPO: ${{ github.repository }}
+        run: |
+          bin="WLED_${TAG#v}_ESP32-S3_4M_dio_psram.bin"
+          test -f "$bin"
+          grep -qaF "$WLED_REPO" "$bin"
+          # Past in de app-partitie van 1,5 MB
+          test "$(stat -c %s "$bin")" -le $((0x180000))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: wled/build_output/release/*.bin
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          gh release create "$TAG" ./*.bin --title "WLED $TAG (bed)" \
+            --notes "Gebouwd uit https://github.com/wled/WLED/releases/tag/$TAG"
